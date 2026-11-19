@@ -103,6 +103,14 @@ static const char *protocols[] = { "anyconnect", "nc", "gp", NULL};
  */
 #define OC_MAX_USERPASS_FORMS 1
 
+/*
+ * A rejection coming this many seconds or more after the credentials were
+ * sent means that the password was accepted and the second factor (push
+ * notification) was not approved in time. The password is then kept so
+ * that the user does not have to type it again on the next attempt.
+ */
+#define OC_SECOND_FACTOR_TIMEOUT_MIN 20
+
 struct oc_private_data {
 	struct vpn_provider *provider;
 	struct connman_task *task;
@@ -123,6 +131,8 @@ struct oc_private_data {
 	bool tried_passphrase;
 	bool group_set;
 	int userpass_forms;
+	gint64 userpass_sent;
+	bool keep_password;
 };
 
 typedef void (*request_input_reply_cb_t) (DBusMessage *reply,
@@ -840,15 +850,30 @@ static gboolean process_auth_form(void *user_data)
 		 * not hammer the server (and lock the account).
 		 */
 		if (++data->userpass_forms > OC_MAX_USERPASS_FORMS) {
-			connman_warn("Credentials rejected %d times, giving up",
-						OC_MAX_USERPASS_FORMS);
+			gint64 elapsed = (g_get_monotonic_time() -
+					data->userpass_sent) / G_USEC_PER_SEC;
+
 			vpn_provider_add_error(data->provider,
 					VPN_PROVIDER_ERROR_AUTH_FAILED);
-			clear_provider_credentials(data->provider, true);
+
+			if (elapsed >= OC_SECOND_FACTOR_TIMEOUT_MIN) {
+				connman_warn("Credentials rejected after %d s, "
+					"second factor not approved in time, "
+					"keeping the password",
+					(int)elapsed);
+				data->keep_password = true;
+			} else {
+				connman_warn("Credentials rejected after %d s, "
+					"giving up", (int)elapsed);
+				clear_provider_credentials(data->provider,
+								true);
+			}
+
 			data->err = -EACCES;
 			form_data->status = OC_FORM_RESULT_ERR;
 			goto out;
 		}
+		data->userpass_sent = g_get_monotonic_time();
 		break;
 
 	case OC_CONNECT_PKCS:
@@ -983,7 +1008,7 @@ static gboolean authenticated(void *user_data)
 
 	if (rv == 0)
 		rv = run_connect(data, openconnect_get_cookie(data->vpninfo));
-	else if (rv < 0)
+	else if (rv < 0 && !data->keep_password)
 		clear_provider_credentials(data->provider, true);
 
 	openconnect_vpninfo_free(data->vpninfo);
