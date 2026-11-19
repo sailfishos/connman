@@ -133,6 +133,7 @@ struct oc_private_data {
 	int userpass_forms;
 	gint64 userpass_sent;
 	bool keep_password;
+	bool cancelled;
 };
 
 typedef void (*request_input_reply_cb_t) (DBusMessage *reply,
@@ -1008,13 +1009,26 @@ static gboolean authenticated(void *user_data)
 
 	if (rv == 0)
 		rv = run_connect(data, openconnect_get_cookie(data->vpninfo));
-	else if (rv < 0 && !data->keep_password)
+	else if (rv < 0 && !data->keep_password && !data->cancelled)
 		clear_provider_credentials(data->provider, true);
 
 	openconnect_vpninfo_free(data->vpninfo);
 	data->vpninfo = NULL;
 
-	if (rv != -EINPROGRESS) {
+	if (data->cancelled) {
+		struct vpn_provider *provider = data->provider;
+
+		/*
+		 * Disconnect requested while authenticating (e.g. the user
+		 * gave up waiting for the second factor): this is not a
+		 * failure. Report a cancel and go back to idle instead of
+		 * leaving the connection in the failure state.
+		 */
+		connman_info("Authentication cancelled by disconnect");
+		oc_connect_done(data, ECANCELED);
+		vpn_provider_set_state(provider, VPN_PROVIDER_STATE_IDLE);
+		free_private_data(data);
+	} else if (rv != -EINPROGRESS) {
 		int err = data->err ? data->err : rv;
 
 		/*
@@ -1789,6 +1803,8 @@ static void oc_disconnect(struct vpn_provider *provider)
 
 	if (data->cookie_thread) {
 		char cmd = OC_CMD_CANCEL;
+
+		data->cancelled = true;
 		int w = write(data->fd_cmd, &cmd, 1);
 		if (w != 1)
 			DBG("Write failed, might be leaking a thread");
