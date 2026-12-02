@@ -5354,23 +5354,6 @@ static void set_error(struct connman_service *service,
  */
 #define VPN_LOCAL_NETWORKS "VPN.LocalNetworks"
 
-static struct connman_service *get_transport_service(void)
-{
-	GList *list;
-
-	for (list = service_list; list; list = list->next) {
-		struct connman_service *service = list->data;
-
-		if (service->type == CONNMAN_SERVICE_TYPE_VPN)
-			continue;
-
-		if (is_connected(service->state))
-			return service;
-	}
-
-	return NULL;
-}
-
 static bool vpn_on_local_network(struct connman_service *vpn,
 					struct connman_service *transport)
 {
@@ -5410,6 +5393,35 @@ static bool vpn_on_local_network(struct connman_service *vpn,
 	g_strfreev(names);
 
 	return found;
+}
+
+/*
+ * True if any connected (ready or online) Wi-Fi is a local network of the
+ * VPN. The default service is not enough: when the device joins the home
+ * Wi-Fi, the Wi-Fi is ready while the cellular network is still the
+ * default (online) one, and the VPN was connected again right after
+ * being disconnected for the home Wi-Fi (OTP asked, then disconnected
+ * again when the Wi-Fi went online).
+ */
+static bool vpn_on_connected_local_network(struct connman_service *vpn)
+{
+	GList *list;
+
+	if (!vpn || vpn->type != CONNMAN_SERVICE_TYPE_VPN)
+		return false;
+
+	for (list = service_list; list; list = list->next) {
+		struct connman_service *service = list->data;
+
+		if (service->type != CONNMAN_SERVICE_TYPE_WIFI ||
+				!is_connected(service->state))
+			continue;
+
+		if (vpn_on_local_network(vpn, service))
+			return true;
+	}
+
+	return false;
 }
 
 static void disconnect_vpns_on_local_network(struct connman_service *transport)
@@ -5501,8 +5513,8 @@ static DBusMessage *set_property(DBusConnection *conn,
 			service_set_new_service(service, false);
 
 			service_save(service);
-			if (autoconnect && vpn_on_local_network(service,
-						get_transport_service())) {
+			if (autoconnect &&
+				vpn_on_connected_local_network(service)) {
 				/* Connecting from the UI sets AutoConnect */
 				DBG("VPN %s not connected on a local network",
 							service->name);
@@ -6494,9 +6506,9 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 		if (is_ignore(service) || !service->favorite)
 			continue;
 
-		if (vpn_on_local_network(service, def_service)) {
-			DBG("service %p on local network %s, not connected",
-						service, def_service->name);
+		if (vpn_on_connected_local_network(service)) {
+			DBG("service %p on a local network, not connected",
+								service);
 			continue;
 		}
 
@@ -6804,7 +6816,7 @@ static DBusMessage *connect_service(DBusConnection *conn,
 	if (err == -EINPROGRESS)
 		return __connman_error_operation_timeout(msg);
 
-	if (vpn_on_local_network(service, get_transport_service()))
+	if (vpn_on_connected_local_network(service))
 		return __connman_error_permission_denied(msg);
 
 	service->ignore = false;
@@ -9512,6 +9524,12 @@ int __connman_service_connect(struct connman_service *service,
 
 	if (!is_ipconfig_usable(service))
 		return -ENOLINK;
+
+	/* Never start a VPN on one of its local networks, whatever asks */
+	if (vpn_on_connected_local_network(service)) {
+		DBG("VPN %s on a local network, not connected", service->name);
+		return -EPERM;
+	}
 
 	__connman_service_clear_error(service);
 
