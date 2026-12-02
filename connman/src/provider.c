@@ -27,6 +27,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <gdbus.h>
 #include <gweb/gresolv.h>
 
@@ -440,6 +442,66 @@ int __connman_provider_remove_by_path(const char *path)
 	return -ENXIO;
 }
 
+/*
+ * A VPN interface carries one IPv4 address. When the VPN gets a new
+ * address (a new login after a network change gives a new one, possibly
+ * on the same interface), remove the addresses left by the previous
+ * session: with two addresses the kernel kept sending from the old one,
+ * which the VPN server drops, and nothing went through the tunnel.
+ */
+static void remove_stale_ipv4(int index, const char *keep)
+{
+	struct ifaddrs *ifaddr, *ifa;
+	char *ifname;
+
+	if (index < 0 || !keep)
+		return;
+
+	ifname = connman_inet_ifname(index);
+	if (!ifname)
+		return;
+
+	if (getifaddrs(&ifaddr) < 0) {
+		g_free(ifname);
+		return;
+	}
+
+	for (ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+		struct connman_ipaddress *stale;
+		char addr[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
+
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET ||
+				!ifa->ifa_netmask ||
+				g_strcmp0(ifa->ifa_name, ifname))
+			continue;
+
+		if (!inet_ntop(AF_INET, &((struct sockaddr_in *)
+					ifa->ifa_addr)->sin_addr,
+					addr, sizeof(addr)) ||
+				!inet_ntop(AF_INET, &((struct sockaddr_in *)
+					ifa->ifa_netmask)->sin_addr,
+					mask, sizeof(mask)))
+			continue;
+
+		if (!g_strcmp0(addr, keep))
+			continue;
+
+		connman_info("Removing stale VPN address %s from %s (new %s)",
+							addr, ifname, keep);
+
+		stale = connman_ipaddress_alloc(AF_INET);
+		if (!stale)
+			continue;
+
+		connman_ipaddress_set_ipv4(stale, addr, mask, NULL);
+		connman_inet_clear_address(index, stale);
+		connman_ipaddress_free(stale);
+	}
+
+	freeifaddrs(ifaddr);
+	g_free(ifname);
+}
+
 static int set_connected(struct connman_provider *provider,
 					bool connected)
 {
@@ -468,6 +530,8 @@ static int set_connected(struct connman_provider *provider,
 		}
 
 		if (ipconfig_ipv4) {
+			remove_stale_ipv4(provider->index,
+				__connman_ipconfig_get_local(ipconfig_ipv4));
 			__connman_ipconfig_address_add(ipconfig_ipv4);
 			__connman_ipconfig_gateway_add(ipconfig_ipv4);
 		}
