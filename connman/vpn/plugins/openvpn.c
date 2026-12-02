@@ -918,7 +918,12 @@ static void request_input_credentials_reply(DBusMessage *reply,
 		dbus_message_iter_next(&dict);
 	}
 
-	if (!password || !username) {
+	/* Username not asked: the one of the VPN configuration */
+	if (!username)
+		username = (char *)vpn_provider_get_string(data->provider,
+							"OpenVPN.Username");
+
+	if (!password || !username || !*username) {
 		vpn_provider_indicate_error(data->provider,
 					VPN_PROVIDER_ERROR_AUTH_FAILED);
 		err = EACCES;
@@ -939,6 +944,7 @@ static int request_credentials_input(struct ov_private_data *data)
 	const char *path, *agent_sender, *agent_path;
 	DBusMessageIter iter;
 	DBusMessageIter dict;
+	const char *username;
 	int err;
 	void *agent;
 
@@ -982,9 +988,16 @@ static int request_credentials_input(struct ov_private_data *data)
 				"One-time password");
 	}
 
-	/* Request temporary properties to pass on to openvpn */
-	connman_dbus_dict_append_dict(&dict, "OpenVPN.Username",
-			request_input_append_username, data->provider);
+	/*
+	 * The username belongs to the VPN configuration: when it is known
+	 * only the password (OTP) is asked, so that it is never asked again
+	 * nor lost when the request is cancelled (e.g. the user leaves the
+	 * dialog to read the OTP in another application).
+	 */
+	username = vpn_provider_get_string(data->provider, "OpenVPN.Username");
+	if (!username || !*username)
+		connman_dbus_dict_append_dict(&dict, "OpenVPN.Username",
+				request_input_append_username, data->provider);
 
 	connman_dbus_dict_append_dict(&dict, "OpenVPN.Password",
 			request_input_append_password, NULL);

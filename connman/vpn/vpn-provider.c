@@ -1472,6 +1472,12 @@ static int vpn_provider_save(struct vpn_provider *provider)
 	g_key_file_set_boolean(keyfile, provider->identifier,
 				"SplitRouting", provider->do_split_routing);
 
+	/* The OpenVPN username is part of the VPN configuration */
+	value = vpn_provider_get_string(provider, "OpenVPN.Username");
+	if (value && *value)
+		g_key_file_set_string(keyfile, provider->identifier,
+					"OpenVPN.Username", value);
+
 	if (provider->user_networks) {
 		gchar **networks;
 		gsize network_count;
