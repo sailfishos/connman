@@ -1477,6 +1477,11 @@ static int vpn_provider_save(struct vpn_provider *provider)
 		g_key_file_set_string(keyfile, provider->identifier,
 					"VPN.LocalNetworks", value);
 
+	value = vpn_provider_get_string(provider, "VPN.AutoConnectPriority");
+	if (value)
+		g_key_file_set_string(keyfile, provider->identifier,
+					"VPN.AutoConnectPriority", value);
+
 	/* The OpenVPN username is part of the VPN configuration */
 	value = vpn_provider_get_string(provider, "OpenVPN.Username");
 	if (value && *value)

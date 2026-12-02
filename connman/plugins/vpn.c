@@ -2306,7 +2306,8 @@ static gboolean property_changed(DBusConnection *conn,
 		dbus_message_iter_get_basic(&value, &value_bool);
 		connman_provider_set_ipv6_data_leak_prevention(data->provider,
 								value_bool);
-	} else if (g_str_has_prefix(key, "VPN.LocalNetworks") &&
+	} else if ((g_str_has_prefix(key, "VPN.LocalNetworks") ||
+			g_str_equal(key, "VPN.AutoConnectPriority")) &&
 				dbus_message_iter_get_arg_type(&value) ==
 							DBUS_TYPE_STRING) {
 		dbus_message_iter_get_basic(&value, &str);

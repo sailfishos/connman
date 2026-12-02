@@ -26,6 +26,7 @@
 #endif
 
 #include <errno.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <netdb.h>
@@ -382,6 +383,7 @@ struct connman_service {
 	guint connect_retry_timeout;
 	bool do_split_routing;
 	gint64 vpn_local_network_left;
+	bool vpn_queue_failed;
 	bool new_service;
 	bool hidden_service;
 	char *config_file;
@@ -6539,10 +6541,56 @@ void __connman_service_auto_connect(enum connman_service_connect_reason reason)
 						GUINT_TO_POINTER(reason));
 }
 
+/*
+ * VPN auto connect queue: the VPNs are connected one at a time, in the
+ * order of VPN.AutoConnectPriority (lower first, default 100), so that
+ * the password, MFA and OTP requests of several VPNs do not pile up when
+ * the network changes. A VPN that failed goes to the end of the queue
+ * until it connects or the network changes.
+ */
+#define VPN_AUTOCONNECT_PRIORITY "VPN.AutoConnectPriority"
+#define VPN_AUTOCONNECT_PRIORITY_DEFAULT 100
+/* Seconds to let a new network settle before starting the VPN queue */
+#define VPN_AUTOCONNECT_SETTLE 4
+
+static int vpn_autoconnect_priority(const struct connman_service *service)
+{
+	const char *value;
+	char *end;
+	long prio;
+
+	if (!service->provider)
+		return VPN_AUTOCONNECT_PRIORITY_DEFAULT;
+
+	value = connman_provider_get_string(service->provider,
+						VPN_AUTOCONNECT_PRIORITY);
+	if (!value || !*value)
+		return VPN_AUTOCONNECT_PRIORITY_DEFAULT;
+
+	prio = strtol(value, &end, 10);
+	if (*end || prio < 0 || prio > 1000)
+		return VPN_AUTOCONNECT_PRIORITY_DEFAULT;
+
+	return (int)prio;
+}
+
+static gint vpn_queue_compare(gconstpointer a, gconstpointer b)
+{
+	const struct connman_service *service_a = a;
+	const struct connman_service *service_b = b;
+
+	if (service_a->vpn_queue_failed != service_b->vpn_queue_failed)
+		return service_a->vpn_queue_failed ? 1 : -1;
+
+	return vpn_autoconnect_priority(service_a) -
+				vpn_autoconnect_priority(service_b);
+}
+
 static gboolean run_vpn_auto_connect(gpointer data) {
-	GList *list;
+	GList *list, *queue = NULL;
 	bool need_split = false;
 	bool autoconnectable_vpns = false;
+	bool vpn_connecting = false;
 	int attempts = 0;
 	int timeout = VPN_AUTOCONNECT_TIMEOUT_DEFAULT;
 	struct connman_service *def_service;
@@ -6567,7 +6615,6 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 
 	for (list = service_list; list; list = list->next) {
 		struct connman_service *service = list->data;
-		int res;
 
 		if (service->type != CONNMAN_SERVICE_TYPE_VPN)
 			continue;
@@ -6577,12 +6624,8 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 			if (!service->do_split_routing)
 				need_split = true;
 
-			/*
-			 * If the service is connecting it must be accounted
-			 * for to keep the autoconnection in main loop.
-			 */
 			if (is_connecting(service->state))
-				autoconnectable_vpns = true;
+				vpn_connecting = true;
 
 			continue;
 		}
@@ -6604,14 +6647,35 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 			continue;
 		}
 
+		queue = g_list_insert_sorted(queue, service,
+							vpn_queue_compare);
+	}
+
+	/*
+	 * One VPN at a time: while a VPN is connecting (it may be waiting
+	 * for a password, an MFA approval or an OTP) the next one waits.
+	 */
+	if (vpn_connecting) {
+		DBG("a VPN is connecting, the queue waits");
+		autoconnectable_vpns = true;
+		goto reschedule;
+	}
+
+	for (list = queue; list; list = list->next) {
+		struct connman_service *service = list->data;
+		int res;
+
 		if (need_split && !service->do_split_routing) {
 			DBG("service %p no split routing", service);
 			continue;
 		}
 
-		DBG("service %p %s %s", service, service->name,
+		DBG("service %p %s priority %d%s%s", service, service->name,
+				vpn_autoconnect_priority(service),
+				service->vpn_queue_failed ?
+				" (failed before)" : "",
 				service->do_split_routing ?
-				"split routing" : "");
+				" split routing" : "");
 
 		res = __connman_service_connect(service,
 				CONNMAN_SERVICE_CONNECT_REASON_AUTO);
@@ -6628,10 +6692,13 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 			continue;
 		}
 
-		if (!service->do_split_routing)
-			need_split = true;
+		/* The next VPN of the queue when this one is done */
+		break;
 	}
 
+	g_list_free(queue);
+
+reschedule:
 	/* Stop if there is no VPN to automatically connect.*/
 	if (!autoconnectable_vpns) {
 		DBG("stopping, no autoconnectable VPNs found");
@@ -6680,6 +6747,32 @@ static void vpn_auto_connect(void)
 
 	vpn_autoconnect_id =
 		g_idle_add(run_vpn_auto_connect, NULL);
+}
+
+/*
+ * A transport got connected: give the new network a few seconds to
+ * settle and start a fresh queue round (failed VPNs get their turn back).
+ */
+static void vpn_auto_connect_settle(void)
+{
+	GList *list;
+
+	DBG("");
+
+	for (list = service_list; list; list = list->next) {
+		struct connman_service *service = list->data;
+
+		if (service->type == CONNMAN_SERVICE_TYPE_VPN)
+			service->vpn_queue_failed = false;
+	}
+
+	if (vpn_autoconnect_id) {
+		if (!g_source_remove(vpn_autoconnect_id))
+			return;
+	}
+
+	vpn_autoconnect_id = g_timeout_add_seconds(VPN_AUTOCONNECT_SETTLE,
+						run_vpn_auto_connect, NULL);
 }
 
 bool
@@ -8682,6 +8775,13 @@ static int service_indicate_state(struct connman_service *service)
 	if (old_state == new_state)
 		return -EALREADY;
 
+	if (service->type == CONNMAN_SERVICE_TYPE_VPN) {
+		if (new_state == CONNMAN_SERVICE_STATE_FAILURE)
+			service->vpn_queue_failed = true;
+		else if (is_connected(new_state))
+			service->vpn_queue_failed = false;
+	}
+
 	if (service->type == CONNMAN_SERVICE_TYPE_WIFI &&
 			is_connected(old_state) && !is_connected(new_state))
 		vpns_local_network_left(service);
@@ -8791,7 +8891,7 @@ static int service_indicate_state(struct connman_service *service)
 			single_connected_tech(service);
 		else if (service->type != CONNMAN_SERVICE_TYPE_VPN) {
 			disconnect_vpns_on_local_network(service);
-			vpn_auto_connect();
+			vpn_auto_connect_settle();
 		}
 
 		break;
