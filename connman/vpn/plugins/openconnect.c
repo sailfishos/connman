@@ -95,7 +95,13 @@ static const char *connect_types[] = {"cookie", "cookie_with_userpass",
 			"userpass", "publickey", "pkcs", NULL};
 static const char *protocols[] = { "anyconnect", "nc", "gp", NULL};
 
-#define OC_MAX_USERPASS_FORMS 3
+/*
+ * The login form coming back means that the server rejected the
+ * credentials. Submit them only once: sending the same password again
+ * cannot succeed, triggers a new second factor push each time and can
+ * lock the account. The user is asked on the next manual connect.
+ */
+#define OC_MAX_USERPASS_FORMS 1
 
 struct oc_private_data {
 	struct vpn_provider *provider;
@@ -828,10 +834,10 @@ static gboolean process_auth_form(void *user_data)
 	case OC_CONNECT_USERPASS:
 	case OC_CONNECT_COOKIE_WITH_USERPASS:
 		/*
-		 * The same stored credentials are submitted every time the
-		 * server sends the form again. Stop after a few rounds so that
-		 * rejected credentials do not hammer the server (and lock the
-		 * account) in a tight loop.
+		 * The same stored credentials would be submitted every time
+		 * the server sends the form again. Stop after
+		 * OC_MAX_USERPASS_FORMS rounds so that rejected credentials do
+		 * not hammer the server (and lock the account).
 		 */
 		if (++data->userpass_forms > OC_MAX_USERPASS_FORMS) {
 			connman_warn("Credentials rejected %d times, giving up",
@@ -984,7 +990,13 @@ static gboolean authenticated(void *user_data)
 	data->vpninfo = NULL;
 
 	if (rv != -EINPROGRESS) {
-		oc_connect_done(data, data->err ? data->err : rv);
+		int err = data->err ? data->err : rv;
+
+		/*
+		 * The connect callback expects a positive errno, as it reacts
+		 * to EACCES (rejected credentials) and replies with it.
+		 */
+		oc_connect_done(data, err < 0 ? -err : err);
 		free_private_data(data);
 	}
 

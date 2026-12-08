@@ -530,6 +530,9 @@ static int errorstr2val(const char *error) {
 	if (g_strcmp0(error, CONNMAN_ERROR_INTERFACE ".OperationCanceled") == 0)
 		return -ECANCELED;
 
+	if (g_strcmp0(error, CONNMAN_ERROR_INTERFACE ".PermissionDenied") == 0)
+		return -EACCES;
+
 	return -ECONNREFUSED;
 }
 
@@ -578,6 +581,17 @@ static void connect_reply(DBusPendingCall *call, void *user_data)
 			DBG("%s connect canceled", data->path);
 			connman_provider_set_autoconnect(data->provider, false);
 			break;
+		case -EACCES:
+			/*
+			 * The credentials were rejected. Connecting again
+			 * automatically would only fail again without the
+			 * user being asked (the agent dialog is not shown for
+			 * automatic connections), so turn autoconnect off and
+			 * let the user connect again.
+			 */
+			DBG("%s credentials rejected", data->path);
+			connman_provider_set_autoconnect(data->provider, false);
+			/* fall-through */
 		case -ECONNABORTED:
 			/*
 			 * Coming from VPNs this usually means an auth related
