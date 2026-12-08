@@ -5452,8 +5452,51 @@ static void vpns_local_network_left(struct connman_service *transport)
 	}
 }
 
+static gint64 vpn_local_network_startup;
+
+static bool vpn_has_local_networks(struct connman_service *vpn)
+{
+	const char *value;
+
+	if (!vpn->provider)
+		return false;
+
+	value = connman_provider_get_string(vpn->provider, VPN_LOCAL_NETWORKS);
+	return value && *value;
+}
+
+/* A local network of the VPN is being connected (association, DHCP) */
+static bool vpn_local_network_connecting(struct connman_service *vpn)
+{
+	GList *list;
+
+	for (list = service_list; list; list = list->next) {
+		struct connman_service *service = list->data;
+
+		if (service->type == CONNMAN_SERVICE_TYPE_WIFI &&
+				is_connecting(service->state) &&
+				vpn_on_local_network(vpn, service))
+			return true;
+	}
+
+	return false;
+}
+
 static bool vpn_in_local_network_grace(struct connman_service *vpn)
 {
+	/*
+	 * At start up (boot, restart of connmand) the cellular network is
+	 * usually connected before the Wi-Fi: give the local networks the
+	 * same grace period to show up.
+	 */
+	if (vpn_has_local_networks(vpn) &&
+			g_get_monotonic_time() - vpn_local_network_startup <
+			(gint64)VPN_LOCAL_NETWORK_GRACE * G_USEC_PER_SEC)
+		return true;
+
+	if (vpn_local_network_connecting(vpn))
+		return true;
+
 	if (!vpn->vpn_local_network_left)
 		return false;
 
@@ -11247,6 +11290,8 @@ int __connman_service_init(void)
 	int err;
 
 	DBG("");
+
+	vpn_local_network_startup = g_get_monotonic_time();
 
 	err = connman_agent_driver_register(&agent_driver);
 	if (err < 0) {
