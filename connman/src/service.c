@@ -381,6 +381,7 @@ struct connman_service {
 	guint connect_retry_timer;
 	guint connect_retry_timeout;
 	bool do_split_routing;
+	gint64 vpn_local_network_left;
 	bool new_service;
 	bool hidden_service;
 	char *config_file;
@@ -5424,6 +5425,46 @@ static bool vpn_on_connected_local_network(struct connman_service *vpn)
 	return false;
 }
 
+/*
+ * A local network of a VPN that drops for a few seconds (e.g. the home
+ * Wi-Fi roaming or failing to associate) must not start the VPN over
+ * the cellular network: it would ask for a password or an OTP, then be
+ * disconnected again as soon as the Wi-Fi is back. Once a local network
+ * of a VPN is lost, the VPN is not auto connected for this many seconds.
+ */
+#define VPN_LOCAL_NETWORK_GRACE 60
+
+static void vpns_local_network_left(struct connman_service *transport)
+{
+	GList *list;
+
+	for (list = service_list; list; list = list->next) {
+		struct connman_service *service = list->data;
+
+		if (service->type != CONNMAN_SERVICE_TYPE_VPN ||
+				!vpn_on_local_network(service, transport))
+			continue;
+
+		DBG("VPN %s: local network %s lost, no auto connect for %d s",
+				service->name, transport->name,
+				VPN_LOCAL_NETWORK_GRACE);
+		service->vpn_local_network_left = g_get_monotonic_time();
+	}
+}
+
+static bool vpn_in_local_network_grace(struct connman_service *vpn)
+{
+	if (!vpn->vpn_local_network_left)
+		return false;
+
+	if (g_get_monotonic_time() - vpn->vpn_local_network_left <
+			(gint64)VPN_LOCAL_NETWORK_GRACE * G_USEC_PER_SEC)
+		return true;
+
+	vpn->vpn_local_network_left = 0;
+	return false;
+}
+
 static void disconnect_vpns_on_local_network(struct connman_service *transport)
 {
 	GList *list;
@@ -6509,6 +6550,14 @@ static gboolean run_vpn_auto_connect(gpointer data) {
 		if (vpn_on_connected_local_network(service)) {
 			DBG("service %p on a local network, not connected",
 								service);
+			continue;
+		}
+
+		if (vpn_in_local_network_grace(service)) {
+			DBG("service %p local network lost recently, waiting",
+								service);
+			/* Try again when the grace period is over */
+			autoconnectable_vpns = true;
 			continue;
 		}
 
@@ -8589,6 +8638,10 @@ static int service_indicate_state(struct connman_service *service)
 
 	if (old_state == new_state)
 		return -EALREADY;
+
+	if (service->type == CONNMAN_SERVICE_TYPE_WIFI &&
+			is_connected(old_state) && !is_connected(new_state))
+		vpns_local_network_left(service);
 
 	def_service = connman_service_get_default();
 
