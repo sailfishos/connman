@@ -530,8 +530,19 @@ static int errorstr2val(const char *error) {
 	if (g_strcmp0(error, CONNMAN_ERROR_INTERFACE ".OperationCanceled") == 0)
 		return -ECANCELED;
 
+	if (g_strcmp0(error,
+			CONNMAN_ERROR_INTERFACE ".AddressFamilyNotSupported")
+			== 0)
+		return -EAFNOSUPPORT;
+
+	/* D-Bus error that is sent when the connection timeouts. */
+	if (g_strcmp0(error, "org.freedesktop.DBus.Error.NoReply") == 0)
+		return -ETIMEDOUT;
+
 	return -ECONNREFUSED;
 }
+
+static bool vpn_is_valid_transport(struct connman_service *transport);
 
 static void connect_reply(DBusPendingCall *call, void *user_data)
 {
@@ -539,6 +550,8 @@ static void connect_reply(DBusPendingCall *call, void *user_data)
 	DBusError error;
 	struct connection_data *data = user_data;
 	struct config_create_data *cb_data = data->cb_data;
+	struct connman_service *transport;
+	bool reply_is_error = false;
 
 	DBG("");
 
@@ -562,8 +575,11 @@ static void connect_reply(DBusPendingCall *call, void *user_data)
 
 	dbus_error_init(&error);
 
-	if (dbus_set_error_from_message(&error, reply)) {
+	reply_is_error = dbus_set_error_from_message(&error, reply);
+	if (reply_is_error) {
 		int err = errorstr2val(error.name);
+
+		DBG("error %d/%s", err, error.name);
 
 		switch (err) {
 		case -EINPROGRESS:
@@ -589,6 +605,8 @@ static void connect_reply(DBusPendingCall *call, void *user_data)
 							false);
 			/* fall-through */
 		case -ENOLINK: /* vpnd reports that connmand is not online. */
+		case -EAFNOSUPPORT: /* AF is not supported on transport. */
+		case -ETIMEOUT: /* D-Bus connection timeouts. */
 		case -EISCONN:
 		case -ECONNREFUSED:
 		default:
@@ -613,6 +631,25 @@ static void connect_reply(DBusPendingCall *call, void *user_data)
 	 */
 
 	dbus_message_unref(reply);
+
+	/*
+	 * If VPN was waiting on vpnd and the reply arrives after the default
+	 * service has been changed update the transport to avoid unnecessary
+	 * vpn disconnect check disconnection.
+	 */
+	if (!reply_is_error) {
+		transport = connman_service_lookup_from_identifier(
+							data->service_ident);
+		if (!vpn_is_valid_transport(transport) ||
+				transport != connman_service_get_default()) {
+			DBG("provider %p is waiting, set default as transport",
+						data->provider);
+			transport = connman_service_get_default();
+			data->service_ident = g_strdup(
+				connman_service_get_identifier(transport));
+			DBG("new transport %s set", data->service_ident);
+		}
+	}
 
 out:
 	dbus_pending_call_unref(data->call);
