@@ -2498,6 +2498,10 @@ int vpn_provider_set_state(struct vpn_provider *provider,
 	case VPN_PROVIDER_STATE_READY:
 		return set_connected(provider, true);
 	case VPN_PROVIDER_STATE_DISCONNECT:
+		if (provider->driver && provider->driver->set_state &&
+				provider->driver->get_flags(provider) &
+					VPN_FLAG_NO_DAEMON)
+			provider->driver->set_state(provider, state);
 		return provider_indicate_state(provider, state);
 	case VPN_PROVIDER_STATE_FAILURE:
 		return provider_indicate_state(provider, state);
@@ -3660,6 +3664,17 @@ int vpn_provider_set_ipaddress(struct vpn_provider *provider,
 		__vpn_ipconfig_set_gateway(ipconfig, ipaddress->gateway);
 		__vpn_ipconfig_set_prefixlen(ipconfig, ipaddress->prefixlen);
 	}
+
+	return 0;
+}
+
+int vpn_provider_update_gateway(struct vpn_provider *provider,
+							const char *gateway)
+{
+	if (!provider || !gateway || !*gateway)
+		return -EINVAL;
+
+	send_value(provider->path, "GatewayUpdated", gateway);
 
 	return 0;
 }
