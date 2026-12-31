@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <xtables.h>
+#include <linux/netfilter_ipv4/ip_tables.h>
 #include <errno.h>
 #include <sys/wait.h>
 
@@ -54,13 +55,6 @@ static void set_test_config(enum configtype type)
 /* Start of dummies */
 
 /* xtables dummies */
-
-/* From /usr/include/linux/netfilter_ipv4/ip_tables.h */
-#define IPT_BASE_CTL			64
-#define IPT_SO_SET_REPLACE		(IPT_BASE_CTL)
-#define IPT_SO_SET_ADD_COUNTERS		(IPT_BASE_CTL + 1)
-#define IPT_SO_GET_INFO			(IPT_BASE_CTL)
-#define IPT_SO_GET_ENTRIES		(IPT_BASE_CTL + 1)
 
 /* From /usr/include/linux/netfilter_ipv6/ip6_tables.h */
 #define IP6T_BASE_CTL			64
@@ -319,8 +313,10 @@ int socket(int domain, int type, int protocol)
 int getsockopt(int sockfd, int level, int optname, void *optval,
 			socklen_t *optlen)
 {
-	struct ipt_getinfo *info = NULL;
-	struct ipt_get_entries *entries = NULL;
+	struct ipt_getinfo *info;
+	struct ipt_get_entries *entries;
+	struct ipt_entry *end;
+	struct xt_error_target *error;
 	struct ip6t_getinfo *info6 = NULL;
 	struct ip6t_get_entries *entries6 = NULL;
 
@@ -335,11 +331,23 @@ int getsockopt(int sockfd, int level, int optname, void *optval,
 		switch (optname) {
 		case IPT_SO_GET_ENTRIES:
 			DBG("IPT_SO_GET_ENTRIES");
-			optval = entries;
+			/* User chains precede the final ERROR entry. */
+			entries = optval;
+			end = entries->entrytable;
+			end->target_offset = sizeof(*end);
+			end->next_offset = entries->size;
+			error = (struct xt_error_target *) ipt_get_target(end);
+			error->target.u.target_size = XT_ALIGN(sizeof(*error));
+			g_strlcpy(error->target.u.user.name, XT_ERROR_TARGET,
+					sizeof(error->target.u.user.name));
+			g_strlcpy(error->errorname, XT_ERROR_TARGET,
+					sizeof(error->errorname));
 			break;
 		case IPT_SO_GET_INFO:
 			DBG("IPT_SO_GET_INFO");
-			optval = info;
+			info = optval;
+			info->num_entries = 1;
+			info->size = sizeof(*end) + XT_ALIGN(sizeof(*error));
 			break;
 		default:
 			DBG("optname %d", optname);
@@ -372,6 +380,8 @@ int getsockopt(int sockfd, int level, int optname, void *optval,
 	return 0;
 }
 
+static struct ipt_replace *replacement;
+
 int setsockopt(int sockfd, int level, int optname, const void *optval,
 			socklen_t optlen)
 {
@@ -385,6 +395,7 @@ int setsockopt(int sockfd, int level, int optname, const void *optval,
 		switch (optname) {
 		case IPT_SO_SET_REPLACE:
 			DBG("IPT_SO_SET_REPLACE");
+			replacement = g_memdup2(optval, optlen);
 			return 0;
 		case IPT_SO_SET_ADD_COUNTERS:
 			DBG("IPT_SO_SET_ADD_COUNTERS");
@@ -431,6 +442,91 @@ static void iptables_test_basic0()
 				"-p tcp -m tcp --dport 42 -j ACCEPT"), ==, 0);
 
 	__connman_iptables_cleanup();
+}
+
+/* Check the actual verdict and destination in the submitted table. */
+static void check_rule(const char *destination)
+{
+	struct ipt_entry *entry;
+	int verdict = 0;
+	int offset = -1;
+	int rules = 0;
+
+	g_assert_cmpint(__connman_iptables_commit(AF_INET, "filter"), ==, 0);
+	g_assert_nonnull(replacement);
+
+	xt_entry_foreach(entry, replacement->entries, replacement->size) {
+		struct xt_entry_target *target = ipt_get_target(entry);
+
+		if (!strcmp(target->u.user.name, XT_ERROR_TARGET)) {
+			if (!g_strcmp0((char *) target->data, destination))
+				offset = (char *) entry -
+					(char *) replacement->entries +
+					entry->next_offset;
+		} else {
+			struct xt_standard_target *standard =
+					(struct xt_standard_target *) target;
+
+			if (standard->verdict != XT_RETURN) {
+				verdict = standard->verdict;
+				rules++;
+			}
+		}
+	}
+
+	g_assert_cmpint(rules, ==, 1);
+
+	if (destination) {
+		g_assert_cmpint(offset, >, 0);
+		g_assert_cmpint(verdict, ==, offset);
+	} else {
+		g_assert_cmpint(verdict, ==, -NF_ACCEPT - 1);
+	}
+
+	g_clear_pointer(&replacement, g_free);
+	__connman_iptables_cleanup();
+}
+
+static void test_jump_offset(gconstpointer data)
+{
+	bool flush = GPOINTER_TO_INT(data);
+
+	set_test_config(TEST_CONFIG_PASS);
+	__connman_iptables_init();
+	g_assert(!__connman_iptables_new_chain(AF_INET, "filter", "source"));
+	g_assert(!__connman_iptables_new_chain(AF_INET, "filter", "middle"));
+	g_assert(!__connman_iptables_new_chain(AF_INET, "filter", "later"));
+
+	if (flush)
+		g_assert(!__connman_iptables_append(AF_INET, "filter",
+						"middle", "-j DROP"));
+
+	g_assert(!__connman_iptables_append(AF_INET, "filter", "source",
+						"-j later"));
+
+	if (flush)
+		g_assert(!__connman_iptables_flush_chain(AF_INET, "filter",
+							"middle"));
+	else
+		g_assert(!__connman_iptables_delete_chain(AF_INET, "filter",
+							"middle"));
+
+	check_rule("later");
+}
+
+static void test_delete_verdict(void)
+{
+	set_test_config(TEST_CONFIG_PASS);
+	__connman_iptables_init();
+	g_assert(!__connman_iptables_new_chain(AF_INET, "filter", "source"));
+	g_assert(!__connman_iptables_append(AF_INET, "filter", "source",
+						"-j ACCEPT"));
+	g_assert(!__connman_iptables_append(AF_INET, "filter", "source",
+						"-j DROP"));
+	g_assert(!__connman_iptables_delete(AF_INET, "filter", "source",
+						"-j DROP"));
+
+	check_rule(NULL);
 }
 
 /*
@@ -684,6 +780,11 @@ int main (int argc, char *argv[])
 	__connman_log_init(argv[0], option_debug, false, false,
 			"Unit Tests Connection Manager", VERSION);
 
+	g_test_add_data_func("/iptables/flush", GINT_TO_POINTER(true),
+							test_jump_offset);
+	g_test_add_data_func("/iptables/delete", GINT_TO_POINTER(false),
+							test_jump_offset);
+	g_test_add_func("/iptables/verdict", test_delete_verdict);
 	g_test_add_func("/iptables/test_basic0", iptables_test_basic0);
 	g_test_add_func("/iptables/test_jmp_ok0", iptables_test_jmp_ok0);
 	g_test_add_func("/iptables/test_jmp_ok1", iptables_test_jmp_ok1);

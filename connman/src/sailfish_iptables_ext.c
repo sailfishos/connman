@@ -5,6 +5,7 @@
  *  functionality.
  *
  *  Copyright (C) 2017-2018 Jolla Ltd. All rights reserved.
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *  Contact: Jussi Laakkonen <jussi.laakkonen@jolla.com>
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -178,6 +179,16 @@ static gboolean str_has_connman_prefix(const gchar* str)
 		return false;
 
 	return g_str_has_prefix(str,"connman-");
+}
+
+static gboolean str_has_oem_prefix(const gchar *str)
+{
+	return str && g_str_has_prefix(str, "oem_");
+}
+
+static gboolean str_has_ignored_prefix(const gchar *str)
+{
+	return str_has_connman_prefix(str) || str_has_oem_prefix(str);
 }
 
 static gboolean str_contains_connman(const gchar* str)
@@ -549,7 +560,10 @@ void print_iptables_rule(GString* line, const struct ipt_entry *e,
 		struct xtc_handle *h, const char *chain, int counters)
 {
 	const struct xt_entry_target *t = NULL;
-	const char *target_name = NULL;
+	const char *target_name = iptc_get_target(e, h);
+
+	if (str_has_ignored_prefix(target_name))
+		return;
 
 	/* print counters for iptables-save */
 	if (counters > 0)
@@ -590,8 +604,6 @@ void print_iptables_rule(GString* line, const struct ipt_entry *e,
 			(unsigned long long)e->counters.bcnt);
 
 	/* Print target name and targinfo part */
-	// iptc_get_target() returns an empty string if target does not exist
-	target_name = iptc_get_target(e, h);
 	t = ipt_get_target((struct ipt_entry *)e);
 
 	if (t->u.user.name[0]) {
@@ -750,8 +762,8 @@ static int iptables_save_table(const char *fpath, GString** output,
 	 * thereby preventing dependency conflicts */
 	for (chain = iptc_first_chain(h); chain; chain = iptc_next_chain(h)) {
 
-		// Skip chains with connman prefix
-		if(str_has_connman_prefix(chain))
+		/* Skip ConnMan and vendor chains. */
+		if (str_has_ignored_prefix(chain))
 			continue;
 
 		g_string_append_printf(line,":%s ", chain);
@@ -771,8 +783,8 @@ static int iptables_save_table(const char *fpath, GString** output,
 	for (chain = iptc_first_chain(h); chain; chain = iptc_next_chain(h)) {
 		const struct ipt_entry *e = NULL;
 
-		// Skip chains with connman prefix
-		if(str_has_connman_prefix(chain))
+		/* Skip ConnMan and vendor chains. */
+		if (str_has_ignored_prefix(chain))
 			continue;
 
 		/* Dump out rules */
@@ -798,6 +810,36 @@ static int iptables_save_table(const char *fpath, GString** output,
 		return 0;
 }
 
+static int iptables_clear_chain(const char *chain, struct xtc_handle *h)
+{
+	const struct ipt_entry *entry, *next;
+	guint index = 0;
+
+	for (entry = iptc_first_rule(chain, h); entry;
+					entry = iptc_next_rule(entry, h)) {
+		if (str_has_oem_prefix(iptc_get_target(entry, h)))
+			break;
+	}
+
+	if (!entry)
+		return iptc_flush_entries(chain, h) ? 0 : 1;
+
+	/*
+	 * Advance before deleting. Only retained rules move the zero-based
+	 * index forward, since deletion shifts the following rules down.
+	 */
+	for (entry = iptc_first_rule(chain, h); entry; entry = next) {
+		next = iptc_next_rule(entry, h);
+
+		if (str_has_oem_prefix(iptc_get_target(entry, h)))
+			index++;
+		else if (!iptc_delete_num_entry(chain, index, h))
+			return 1;
+	}
+
+	return 0;
+}
+
 static int iptables_clear_table(const char *table_name)
 {
 	struct xtc_handle *h = NULL;
@@ -819,15 +861,17 @@ static int iptables_clear_table(const char *table_name)
 
 	for (chain = iptc_first_chain(h); chain; chain = iptc_next_chain(h)) {
 
-		// Skip chains with connman prefix
-		if (str_has_connman_prefix(chain))
+		/* Keep ConnMan and vendor chains. */
+		if (str_has_ignored_prefix(chain))
 			continue;
 
-		if (!iptc_flush_entries(chain,h))
+		if (iptables_clear_chain(chain, h)) {
 			rval = 1;
+			break;
+		}
 	}
 
-	if (!iptc_commit(h))
+	if (!rval && !iptc_commit(h))
 		rval = 1;
 
 	if (h)
@@ -904,9 +948,11 @@ static int iptables_parse_policy(const gchar* table_name, const gchar* policy)
 
 	if (tokens && g_strv_length(tokens) == policy_tokens) {
 
-		// Check chain for connman prefix
-		if(str_has_connman_prefix(tokens[0]))
+		/* Ignore ConnMan and vendor chains. */
+		if (str_has_ignored_prefix(tokens[0])) {
+			rval = 0;
 			goto out;
+		}
 
 		gchar** counter_tokens = g_strsplit_set(tokens[2], "[:]", -1);
 
@@ -1016,15 +1062,8 @@ static int iptables_parse_rule(const gchar* table_name, gchar* rule)
 	if (argc < 4 || !argv[0][0])
 		goto out;
 
-	/* Discard all rules that have prefix "connman-" in chain name or
-	 * target name. Chain = token[1], target = last token.
-	 */
-	if (str_has_connman_prefix(argv[1]) ||
-		str_has_connman_prefix(argv[argc - 1])) {
-		DBG("Skipping connman rule \"%s\"", rule);
-		rval = 0; // Not an error situation
-		goto out;
-	}
+	if (str_has_ignored_prefix(argv[1]))
+		goto skip;
 
 	rule_str = g_string_new(NULL);
 
@@ -1035,6 +1074,13 @@ static int iptables_parse_rule(const gchar* table_name, gchar* rule)
 	 */
 	for (i = 2; i < argc; ) {
 		const char *arg = argv[i++];
+
+		if ((!g_strcmp0(arg, "-j") || !g_strcmp0(arg, "-g") ||
+				!g_strcmp0(arg, "--jump") ||
+				!g_strcmp0(arg, "--goto")) &&
+				str_has_ignored_prefix(argv[i]))
+			goto skip;
+
 		if (!g_strcmp0(arg, "-m")) {
 			const char *match = argv[i++];
 			if (!match) {
@@ -1131,6 +1177,12 @@ static int iptables_parse_rule(const gchar* table_name, gchar* rule)
 			ERR("iptables_parse_rule() rule %s commit failed",
 						rule);
 	}
+
+	goto out;
+
+skip:
+	DBG("Skipping managed rule \"%s\"", rule);
+	rval = 0;
 out:
 	if (rule_str)
 		g_string_free(rule_str, true);
@@ -1626,4 +1678,3 @@ struct iptables_content* connman_iptables_get_content(const char *table_name)
 
 	return content;
 }
-
