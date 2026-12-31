@@ -1448,36 +1448,28 @@ static bool is_same_target(struct xt_entry_target *xt_e_t1,
 	if (!xt_e_t1 || !xt_e_t2)
 		return false;
 
-	if (g_strcmp0(xt_e_t1->u.user.name, "") == 0 &&
-			g_strcmp0(xt_e_t2->u.user.name, "") == 0) {
-		/* fallthrough */
-		return true;
+	if (xt_e_t1->u.target_size != xt_e_t2->u.target_size ||
+			g_strcmp0(xt_e_t1->u.user.name, xt_e_t2->u.user.name))
+		return false;
 
 	/*
-	 * IPT_STANDARD_TARGET and IP6T_STANDARD_TARGET are defined by
-	 * XT_STANDARD_TARGET
+	 * Standard targets share an empty name. The verdict identifies
+	 * the action or the destination chain.
 	 */
-	} else if (g_strcmp0(xt_e_t1->u.user.name, XT_STANDARD_TARGET) == 0) {
+	if (!g_strcmp0(xt_e_t1->u.user.name, XT_STANDARD_TARGET)) {
 		struct xt_standard_target *xt_s_t1;
 		struct xt_standard_target *xt_s_t2;
 
 		xt_s_t1 = (struct xt_standard_target *) xt_e_t1;
 		xt_s_t2 = (struct xt_standard_target *) xt_e_t2;
 
-		if (xt_s_t1->verdict != xt_s_t2->verdict)
-			return false;
-	} else {
-		if (xt_e_t1->u.target_size != xt_e_t2->u.target_size)
-			return false;
+		return xt_s_t1->verdict == xt_s_t2->verdict;
+	}
 
-		if (g_strcmp0(xt_e_t1->u.user.name, xt_e_t2->u.user.name) != 0)
+	for (i = 0; i < xt_e_t1->u.target_size -
+			sizeof(struct xt_standard_target); i++) {
+		if ((xt_e_t1->data[i] ^ xt_e_t2->data[i]) != 0)
 			return false;
-
-		for (i = 0; i < xt_e_t1->u.target_size -
-				sizeof(struct xt_standard_target); i++) {
-			if ((xt_e_t1->data[i] ^ xt_e_t2->data[i]) != 0)
-				return false;
-		}
 	}
 
 	return true;
