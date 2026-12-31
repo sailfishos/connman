@@ -3,6 +3,7 @@
  *  Connection Manager
  *
  *  Copyright (C) 2007-2013  Intel Corporation. All rights reserved.
+ *  Copyright (C) 2026 Jolla Mobile Ltd
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License version 2 as
@@ -777,17 +778,16 @@ static void update_offsets(struct connman_iptables *table)
 	}
 }
 
-static void update_targets_reference(struct connman_iptables *table,
-				struct connman_iptables_entry *entry_before,
-				struct connman_iptables_entry *modified_entry,
-				bool is_removing)
+/*
+ * A jump stores a byte offset into the table. Move targets at and after
+ * the first surviving entry that changes position.
+ */
+static void shift_jump_targets(struct connman_iptables *table,
+				unsigned int first, int delta)
 {
 	struct connman_iptables_entry *tmp;
 	struct xt_standard_target *t;
 	GList *list;
-	unsigned int offset;
-
-	offset = iptables_entry_get_next_offset(modified_entry);
 
 	for (list = table->entries; list; list = list->next) {
 		tmp = list->data;
@@ -798,30 +798,8 @@ static void update_targets_reference(struct connman_iptables *table,
 		t = (struct xt_standard_target *)
 			iptables_entry_get_target(tmp);
 
-		if (!t)
-			continue;
-
-		if (is_removing) {
-			if (t->verdict >= entry_before->offset)
-				t->verdict -= offset;
-		} else {
-			if (t->verdict > entry_before->offset)
-				t->verdict += offset;
-		}
-	}
-
-	if (is_fallthrough(modified_entry)) {
-		t = (struct xt_standard_target *)
-			iptables_entry_get_target(modified_entry);
-		
-		if (!t)
-			return;
-
-		t->verdict = entry_before->offset +
-			iptables_entry_get_target_offset(modified_entry) +
-			XT_ALIGN(sizeof(struct xt_standard_target));
-		t->target.u.target_size =
-			XT_ALIGN(sizeof(struct xt_standard_target));
+		if (t && t->verdict >= first)
+			t->verdict += delta;
 	}
 }
 
@@ -867,11 +845,20 @@ static int iptables_add_entry(struct connman_iptables *table,
 
 	entry_before = before->data;
 
-	/*
-	 * We've just appended/inserted a new entry. All references
-	 * should be bumped accordingly.
-	 */
-	update_targets_reference(table, entry_before, e, false);
+	/* Jumps to the insertion point must land on the new rule. */
+	shift_jump_targets(table, entry_before->offset + 1,
+					iptables_entry_get_next_offset(e));
+
+	if (is_fallthrough(e)) {
+		struct xt_standard_target *t = (struct xt_standard_target *)
+						iptables_entry_get_target(e);
+
+		t->verdict = entry_before->offset +
+			iptables_entry_get_target_offset(e) +
+			XT_ALIGN(sizeof(struct xt_standard_target));
+		t->target.u.target_size =
+			XT_ALIGN(sizeof(struct xt_standard_target));
+	}
 
 	update_offsets(table);
 
@@ -960,6 +947,8 @@ static int iptables_flush_chain(struct connman_iptables *table,
 	if (builtin >= 0)
 		delete_update_hooks(table, builtin, chain_tail->prev, removed);
 
+	entry = chain_tail->prev->data;
+	shift_jump_targets(table, entry->offset, -removed);
 	update_offsets(table);
 
 	return 0;
@@ -1099,6 +1088,7 @@ static int iptables_delete_chain(struct connman_iptables *table,
 {
 	struct connman_iptables_entry *entry;
 	GList *chain_head, *chain_tail;
+	int removed;
 
 	DBG("table %s chain %s", table->name, name);
 
@@ -1120,11 +1110,13 @@ static int iptables_delete_chain(struct connman_iptables *table,
 	if (chain_head->next != chain_tail->prev)
 		return -EINVAL;
 
-	remove_table_entry(table, entry);
+	removed = remove_table_entry(table, entry);
 
 	entry = chain_tail->prev->data;
-	remove_table_entry(table, entry);
+	removed += remove_table_entry(table, entry);
 
+	entry = chain_tail->data;
+	shift_jump_targets(table, entry->offset, -removed);
 	update_offsets(table);
 
 	return 0;
@@ -1624,8 +1616,6 @@ static int iptables_delete_rule(struct connman_iptables *table,
 
 	DBG("table %s chain %s", table->name, chain_name);
 
-	removed = 0;
-
 	chain_head = find_chain_head(table, chain_name);
 	if (!chain_head)
 		return -EINVAL;
@@ -1663,13 +1653,9 @@ static int iptables_delete_rule(struct connman_iptables *table,
 	if (!entry)
 		return -EINVAL;
 
-	/* We have deleted a rule,
-	 * all references should be bumped accordingly */
-	if (list->next)
-		update_targets_reference(table, list->next->data,
-						list->data, true);
-
-	removed += remove_table_entry(table, entry);
+	removed = iptables_entry_get_next_offset(entry);
+	shift_jump_targets(table, entry->offset + removed, -removed);
+	remove_table_entry(table, entry);
 
 	if (builtin >= 0)
 		delete_update_hooks(table, builtin, chain_head, removed);
